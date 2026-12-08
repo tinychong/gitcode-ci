@@ -1,0 +1,204 @@
+name: gitcode-ci
+
+# 给 GitCode 上的仓跑 CI（公开仓 / 免费 runner）。
+# 认证：GITCODE_RO_TOKEN（只读），走 GIT_ASKPASS，不进 URL / argv / 日志。
+# 用法见 README；本文件是唯一入口，参数全部由 workflow_dispatch 传入。
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "GitCode 仓（owner/name）"
+        required: true
+        type: string
+      ref:
+        description: "分支 / tag / commit"
+        required: false
+        default: "main"
+        type: string
+      build_cmd:
+        description: "构建命令（仓根执行；留空跳过）"
+        required: false
+        default: "cjpm build"
+        type: string
+      test_cmd:
+        description: "测试命令（仓根与每个 extra_test_dirs 各跑一次；留空跳过）"
+        required: false
+        default: "cjpm test"
+        type: string
+      extra_test_dirs:
+        description: "额外测试子目录（空格分隔）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitcode-ci-${{ inputs.repo }}-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  SDK_VERSION: "1.2.1"
+  SDK_URL: "https://cangjie-lang.cn/v1/files/auth/downLoad?nsId=142267&fileName=cangjie-sdk-linux-x64-1.2.1.tar.gz&objectKey=6af2edbae4bd101f57762f7c"
+  SDK_SHA256: "5616624fcb48db150df2accde6669a2c8cc5e851d79e623a5469c4e4cd7a491f"
+
+jobs:
+  build-test:
+    name: "${{ inputs.repo }}@${{ inputs.ref }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Clone ${{ inputs.repo }}
+        env:
+          GITCODE_RO_TOKEN: ${{ secrets.GITCODE_RO_TOKEN }}
+          TARGET_REPO: ${{ inputs.repo }}
+          TARGET_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITCODE_RO_TOKEN:-}" ]; then
+            echo "::error::GITCODE_RO_TOKEN 未配置（Settings → Secrets and variables → Actions）"
+            exit 1
+          fi
+          askpass="$(mktemp)"
+          cat > "$askpass" <<'ASKPASS'
+          #!/bin/sh
+          printf '%s\n' "$GITCODE_RO_TOKEN"
+          ASKPASS
+          chmod 700 "$askpass"
+          trap 'rm -f "$askpass"' EXIT
+          mkdir -p work
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            git clone --depth 1 --branch "$TARGET_REF" "https://oauth2@gitcode.com/${TARGET_REPO}.git" work/repo
+          sha="$(git -C work/repo rev-parse HEAD)"
+          echo "commit=$sha" >> "$GITHUB_ENV"
+          echo "::notice::${TARGET_REPO}@${TARGET_REF} → ${sha}"
+          git -C work/repo log --oneline -1
+
+      - name: Cache Cangjie SDK
+        id: sdk-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/sdk/cangjie
+          key: cangjie-sdk-linux-x64-${{ env.SDK_VERSION }}-${{ env.SDK_SHA256 }}
+
+      - name: Install Cangjie SDK ${{ env.SDK_VERSION }}
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/sdk
+          for i in 1 2 3; do
+            curl -fsSL --retry 3 --retry-delay 5 --max-time 600 -o /tmp/cj.tgz "$SDK_URL" && break
+            echo "download failed, retry $i"; sleep 10
+          done
+          echo "${SDK_SHA256}  /tmp/cj.tgz" | sha256sum -c -
+          mkdir -p /tmp/cj-extract
+          tar -xzf /tmp/cj.tgz -C /tmp/cj-extract
+          mv /tmp/cj-extract/cangjie ~/sdk/cangjie
+          ~/sdk/cangjie/bin/cjc --version
+
+      - name: Prepare env helper
+        run: |
+          set -euo pipefail
+          cat > "$HOME/sdk/env.sh" <<'EOF'
+          export CANGJIE_HOME="$HOME/sdk/cangjie"
+          _had_u=0
+          case "$-" in
+            *u*) _had_u=1; set +u ;;
+          esac
+          pushd "$CANGJIE_HOME" >/dev/null
+          . ./envsetup.sh
+          popd >/dev/null
+          if [ "$_had_u" = "1" ]; then set -u; fi
+          unset _had_u
+          EOF
+          . "$HOME/sdk/env.sh"
+          cjc --version
+          cjpm --version
+
+      - name: Build
+        if: inputs.build_cmd != ''
+        env:
+          BUILD_CMD: ${{ inputs.build_cmd }}
+        run: |
+          set -euo pipefail
+          . "$HOME/sdk/env.sh"
+          cd work/repo
+          echo "+ $BUILD_CMD"
+          bash -c "$BUILD_CMD" 2>&1 | tee /tmp/gitcode-ci-build.log
+
+      - name: Test (root)
+        if: inputs.test_cmd != ''
+        env:
+          TEST_CMD: ${{ inputs.test_cmd }}
+        run: |
+          set -euo pipefail
+          . "$HOME/sdk/env.sh"
+          cd work/repo
+          echo "+ $TEST_CMD"
+          set -o pipefail
+          bash -c "$TEST_CMD" 2>&1 | tee /tmp/gitcode-ci-test-root.log
+          sed -e 's/\x1b\[[0-9;]*m//g' /tmp/gitcode-ci-test-root.log > /tmp/gitcode-ci-test-root.clean.log
+          if grep -q 'FAILED:' /tmp/gitcode-ci-test-root.clean.log; then
+            grep -q 'FAILED: 0' /tmp/gitcode-ci-test-root.clean.log
+          fi
+          grep -E 'Summary: TOTAL' -A3 /tmp/gitcode-ci-test-root.clean.log | tail -4 || true
+
+      - name: Test (extra dirs)
+        if: inputs.test_cmd != '' && inputs.extra_test_dirs != ''
+        env:
+          TEST_CMD: ${{ inputs.test_cmd }}
+          EXTRA_DIRS: ${{ inputs.extra_test_dirs }}
+        run: |
+          set -euo pipefail
+          . "$HOME/sdk/env.sh"
+          for d in $EXTRA_DIRS; do
+            if [ ! -f "work/repo/$d/cjpm.toml" ]; then
+              echo "::warning::跳过 $d（没有 cjpm.toml）"
+              continue
+            fi
+            echo "=== $d"
+            cd "work/repo/$d"
+            key="$(echo "$d" | tr '/' '-')"
+            set -o pipefail
+            bash -c "$TEST_CMD" 2>&1 | tee "/tmp/gitcode-ci-test-$key.log"
+            sed -e 's/\x1b\[[0-9;]*m//g' "/tmp/gitcode-ci-test-$key.log" > "/tmp/gitcode-ci-test-$key.clean.log"
+            if grep -q 'FAILED:' "/tmp/gitcode-ci-test-$key.clean.log"; then
+              grep -q 'FAILED: 0' "/tmp/gitcode-ci-test-$key.clean.log"
+            fi
+            grep -E 'Summary: TOTAL' -A3 "/tmp/gitcode-ci-test-$key.clean.log" | tail -4 || true
+            cd - >/dev/null
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### gitcode-ci"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|:--|:--|"
+            echo "| 仓 | \`${{ inputs.repo }}\` |"
+            echo "| ref | \`${{ inputs.ref }}\` |"
+            echo "| commit | \`${commit:-unknown}\` |"
+            echo "| 结果 | ${{ job.status }} |"
+            echo ""
+            for f in /tmp/gitcode-ci-test-*.clean.log; do
+              [ -f "$f" ] || continue
+              echo "<details><summary>$(basename "$f")</summary>"
+              echo ""
+              echo '```'
+              grep -E 'Summary: TOTAL' -A3 "$f" | tail -4 || echo "(无汇总行)"
+              echo '```'
+              echo "</details>"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs
+          path: /tmp/gitcode-ci-*.log
+          if-no-files-found: ignore
