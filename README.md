@@ -1,10 +1,7 @@
 # gitcode-ci
 
-给 **GitCode 上的仓**跑 GitHub Actions 的公共 CI 入口。动机很直接：
+给 **GitCode 上的仓**跑 GitHub Actions 的公共 CI 入口。
 
-- GitCode 的 Actions 不如 GitHub 生态成熟，而 GitHub 托管 runner 是**公开仓免费不限量**；
-- 但 GitHub runner **匿名拉不动 GitCode**（匿名 HTTPS 对海外 IP 返回 401，与仓库是否公开无关），
-  所以需要一个只读 token 做认证 —— 这正好可以放在一个**公开仓**里：token 是 secret，日志里只会出现 `***`。
 
 ## 怎么用
 
