@@ -43,6 +43,8 @@ env:
   SDK_VERSION: "1.2.1"
   SDK_URL: "https://cangjie-lang.cn/v1/files/auth/downLoad?nsId=142267&fileName=cangjie-sdk-linux-x64-1.2.1.tar.gz&objectKey=6af2edbae4bd101f57762f7c"
   SDK_SHA256: "5616624fcb48db150df2accde6669a2c8cc5e851d79e623a5469c4e4cd7a491f"
+  # SDK tarball 不含 stdx（static/dynamic），另从 cangjie_stdx releases 装 static stdx 到 $CANGJIE_HOME/linux_x86_64_cjnative
+  STDX_VERSION: "1.2.1.1"
 
 jobs:
   build-test:
@@ -98,9 +100,35 @@ jobs:
           mv /tmp/cj-extract/cangjie ~/sdk/cangjie
           ~/sdk/cangjie/bin/cjc --version
 
+      - name: Cache stdx
+        id: stdx-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/sdk/cangjie/linux_x86_64_cjnative
+          key: cangjie-stdx-linux-x64-${{ env.STDX_VERSION }}
+
+      - name: Install stdx ${{ env.STDX_VERSION }}
+        if: steps.stdx-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          zipname="cangjie-stdx-linux-x64-${STDX_VERSION}.zip"
+          url="https://gitcode.com/Cangjie/cangjie_stdx/releases/download/v${STDX_VERSION}/${zipname}"
+          for i in 1 2 3; do
+            curl -fsSL --retry 3 --retry-delay 5 --max-time 300 -o /tmp/stdx.zip "$url" && break
+            echo "stdx download failed, retry $i"; sleep 5
+          done
+          rm -rf /tmp/stdx && mkdir -p /tmp/stdx
+          unzip -q -o /tmp/stdx.zip -d /tmp/stdx
+          mkdir -p "$HOME/sdk/cangjie/linux_x86_64_cjnative"
+          cp -r /tmp/stdx/linux_x86_64_cjnative/static "$HOME/sdk/cangjie/linux_x86_64_cjnative/static"
+          ls "$HOME/sdk/cangjie/linux_x86_64_cjnative/static/stdx" | head -5
+
       - name: Prepare env helper
         run: |
           set -euo pipefail
+          # 大量仓的单测假定 `git init` 默认分支是 main（本机/开发机约定）；runner 默认是 master
+          git config --global init.defaultBranch main
+          git config --global --get init.defaultBranch
           cat > "$HOME/sdk/env.sh" <<'EOF'
           export CANGJIE_HOME="$HOME/sdk/cangjie"
           _had_u=0

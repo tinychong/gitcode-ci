@@ -26,6 +26,8 @@
 |:--|:--|
 | runner | `ubuntu-24.04`（x86_64），timeout 30 min |
 | SDK | Cangjie **1.2.1**（官方直链 + sha256 校验 + `actions/cache`） |
+| stdx | **1.2.1.1**（cangjie_stdx release zip → `~/sdk/cangjie/linux_x86_64_cjnative/static`，单独 cache；SDK tarball 不含 stdx） |
+| git | `init.defaultBranch=main`（runner 默认 master；不少仓单测假定 main） |
 | 依赖 | 无（仓内零依赖；被拉仓若声明 `path` 依赖会失败，需自行改成 registry 版本） |
 
 ## 边界
