@@ -194,6 +194,9 @@ jobs:
         id: cjcov
         env:
           EXCLUDE: ${{ inputs.coverage_exclude }}
+          TARGET_REPO: ${{ inputs.repo }}
+          TARGET_REF: ${{ inputs.ref }}
+          COMMIT_SHA: ${{ env.commit }}
         run: |
           set -euo pipefail
           . "$HOME/sdk/env.sh"
@@ -229,6 +232,47 @@ jobs:
                   t = x["totalLines"]; h = len(x["hitLines"])
                   p = (100.0 * h / t) if t else 0.0
                   f.write(f"| `{x['filepath']}` | {h} | {t} | {p:.1f}% |\n")
+          # 工作台覆盖率页的推送记录（tinyworld.coverage.v1；schema 见 aiws 设计文档 §1）
+          import os, re, time, glob
+          def tests_of(path, label):
+              try:
+                  txt = open(path, encoding="utf-8", errors="replace").read()
+              except OSError:
+                  return None
+              m = re.findall(r"Summary: TOTAL: (\d+)[\s\S]{0,64}?PASSED: (\d+), SKIPPED: (\d+), ERROR: (\d+)[\s\S]{0,64}?FAILED: (\d+)", txt)
+              if not m:
+                  return None
+              t, p, sk, er, fa = (int(v) for v in m[-1])
+              return {"dir": label, "total": t, "passed": p, "failed": fa}
+          tests = []
+          root_t = tests_of("/tmp/cov-test.clean.log", "")
+          if root_t:
+              tests.append(root_t)
+          for path in sorted(glob.glob("/tmp/cov-test-*.clean.log")):
+              lab = os.path.basename(path)[len("cov-test-"):-len(".clean.log")].replace("-", "/")
+              item = tests_of(path, lab)
+              if item:
+                  tests.append(item)
+          rid = os.environ.get("GITHUB_RUN_ID", "0")
+          server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+          record = {
+              "schema": "tinyworld.coverage.v1",
+              "repo": os.environ.get("TARGET_REPO", ""),
+              "ref": os.environ.get("TARGET_REF", "main"),
+              "commit": os.environ.get("COMMIT_SHA", ""),
+              "run_id": int(rid) if rid.isdigit() else 0,
+              "run_url": f"{server}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{rid}",
+              "status": "success",
+              "finished_at": int(time.time()),
+              "all": {"hit": allh, "total": allt},
+              "prod": {"hit": ph, "total": pt},
+              "files": len(fl),
+              "prod_files": len(prod),
+              "tests": tests,
+          }
+          with open("/tmp/cov-record.json", "w") as f:
+              json.dump(record, f, ensure_ascii=False)
+          print("record:", json.dumps(record, ensure_ascii=False))
           EOF
           cat /tmp/cov-summary.txt
 
@@ -268,6 +312,31 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Report coverage to workbench
+        if: always()
+        env:
+          WB_COVERAGE_URL: ${{ vars.WB_COVERAGE_URL || 'https://tinychong.cn/workbench/api/nodes/coverage' }}
+          WB_COVERAGE_TOKEN: ${{ secrets.WB_COVERAGE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ ! -f /tmp/cov-record.json ]; then
+            echo "::warning::没有 /tmp/cov-record.json（覆盖率报告没生成），跳过工作台上报"
+            exit 0
+          fi
+          if [ -z "${WB_COVERAGE_TOKEN:-}" ]; then
+            echo "::warning::WB_COVERAGE_TOKEN 未配置（Settings → Secrets），跳过工作台上报"
+            exit 0
+          fi
+          code="$(curl -sS -o /tmp/cov-post.out -w '%{http_code}' --max-time 30 -X POST "$WB_COVERAGE_URL" \
+            -H "Authorization: Bearer $WB_COVERAGE_TOKEN" -H 'Content-Type: application/json' \
+            --data-binary @/tmp/cov-record.json || true)"
+          echo "POST $WB_COVERAGE_URL → HTTP ${code:-000}"
+          head -c 400 /tmp/cov-post.out 2>/dev/null || true
+          echo
+          if [ "$code" != "200" ]; then
+            echo "::warning::工作台上报失败（HTTP ${code:-000}）—— CI 结果不受影响"
+          fi
+
       - name: Upload coverage report
         if: always()
         uses: actions/upload-artifact@v7
@@ -278,4 +347,5 @@ jobs:
             /tmp/cov-test.clean.log
             /tmp/cov-test-*.clean.log
             /tmp/cov-cjcov.log
+            /tmp/cov-record.json
           if-no-files-found: warn
