@@ -158,7 +158,7 @@ jobs:
             grep -q 'FAILED: 0' /tmp/cov-test.clean.log
           fi
           echo "--- gcno/gcda:"
-          find . -name '*.gcno' -o -name '*.gcda' | sort | head -40
+          find . -name '*.gcno' -o -name '*.gcda' | sort | head -40 || true
 
       - name: Coverage test (extra dirs)
         if: inputs.extra_test_dirs != ''
@@ -188,7 +188,7 @@ jobs:
             cd "$GITHUB_WORKSPACE"
           done
           echo "--- gcno/gcda:"
-          find work/repo -name '*.gcno' -o -name '*.gcda' | sort | head -60
+          find work/repo -name '*.gcno' -o -name '*.gcda' | sort | head -60 || true
 
       - name: Generate coverage report (cjcov)
         id: cjcov
