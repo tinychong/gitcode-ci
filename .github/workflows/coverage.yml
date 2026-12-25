@@ -1,0 +1,240 @@
+name: gitcode-coverage
+
+# 在 GitHub Actions 上跑覆盖率（cjcov）：cjpm test --coverage → cjcov HTML/JSON 报告 → artifact + Step Summary。
+# 仅为可行性验证入口：目标是仓根包（cjpm test --coverage），跨子目录（tests/llt 等）暂不支持。
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "GitCode 仓（owner/name）"
+        required: true
+        type: string
+      ref:
+        description: "分支 / tag / commit"
+        required: false
+        default: "main"
+        type: string
+      test_cmd:
+        description: "覆盖率测试命令（仓根执行）"
+        required: false
+        default: "cjpm test --coverage"
+        type: string
+      coverage_exclude:
+        description: "cjcov -e（源码前缀排除，可留空）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitcode-coverage-${{ inputs.repo }}-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  SDK_VERSION: "1.2.1"
+  SDK_URL: "https://cangjie-lang.cn/v1/files/auth/downLoad?nsId=142267&fileName=cangjie-sdk-linux-x64-1.2.1.tar.gz&objectKey=6af2edbae4bd101f57762f7c"
+  SDK_SHA256: "5616624fcb48db150df2accde6669a2c8cc5e851d79e623a5469c4e4cd7a491f"
+  STDX_VERSION: "1.2.1.1"
+
+jobs:
+  coverage:
+    name: "${{ inputs.repo }}@${{ inputs.ref }} (coverage)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Clone ${{ inputs.repo }}
+        env:
+          GITCODE_RO_TOKEN: ${{ secrets.GITCODE_RO_TOKEN }}
+          TARGET_REPO: ${{ inputs.repo }}
+          TARGET_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITCODE_RO_TOKEN:-}" ]; then
+            echo "::error::GITCODE_RO_TOKEN 未配置"
+            exit 1
+          fi
+          askpass="$(mktemp)"
+          cat > "$askpass" <<'ASKPASS'
+          #!/bin/sh
+          printf '%s\n' "$GITCODE_RO_TOKEN"
+          ASKPASS
+          chmod 700 "$askpass"
+          trap 'rm -f "$askpass"' EXIT
+          mkdir -p work
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            git clone --depth 1 --branch "$TARGET_REF" "https://oauth2@gitcode.com/${TARGET_REPO}.git" work/repo
+          sha="$(git -C work/repo rev-parse HEAD)"
+          echo "commit=$sha" >> "$GITHUB_ENV"
+          echo "::notice::${TARGET_REPO}@${TARGET_REF} → ${sha}"
+          git -C work/repo log --oneline -1
+
+      - name: Cache Cangjie SDK
+        id: sdk-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/sdk/cangjie
+          key: cangjie-sdk-linux-x64-${{ env.SDK_VERSION }}-${{ env.SDK_SHA256 }}
+
+      - name: Install Cangjie SDK ${{ env.SDK_VERSION }}
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/sdk
+          for i in 1 2 3; do
+            curl -fsSL --retry 3 --retry-delay 5 --max-time 600 -o /tmp/cj.tgz "$SDK_URL" && break
+            echo "download failed, retry $i"; sleep 10
+          done
+          echo "${SDK_SHA256}  /tmp/cj.tgz" | sha256sum -c -
+          mkdir -p /tmp/cj-extract
+          tar -xzf /tmp/cj.tgz -C /tmp/cj-extract
+          mv /tmp/cj-extract/cangjie ~/sdk/cangjie
+          ~/sdk/cangjie/bin/cjc --version
+
+      - name: Cache stdx
+        id: stdx-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/sdk/cangjie/linux_x86_64_cjnative
+          key: cangjie-stdx-linux-x64-${{ env.STDX_VERSION }}
+
+      - name: Install stdx ${{ env.STDX_VERSION }}
+        if: steps.stdx-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          zipname="cangjie-stdx-linux-x64-${STDX_VERSION}.zip"
+          url="https://gitcode.com/Cangjie/cangjie_stdx/releases/download/v${STDX_VERSION}/${zipname}"
+          for i in 1 2 3; do
+            curl -fsSL --retry 3 --retry-delay 5 --max-time 300 -o /tmp/stdx.zip "$url" && break
+            echo "stdx download failed, retry $i"; sleep 5
+          done
+          rm -rf /tmp/stdx && mkdir -p /tmp/stdx
+          unzip -q -o /tmp/stdx.zip -d /tmp/stdx
+          mkdir -p "$HOME/sdk/cangjie/linux_x86_64_cjnative"
+          cp -r /tmp/stdx/linux_x86_64_cjnative/static "$HOME/sdk/cangjie/linux_x86_64_cjnative/static"
+          ls "$HOME/sdk/cangjie/linux_x86_64_cjnative/static/stdx" | head -5
+
+      - name: Prepare env helper
+        run: |
+          set -euo pipefail
+          git config --global init.defaultBranch main
+          cat > "$HOME/sdk/env.sh" <<'EOF'
+          export CANGJIE_HOME="$HOME/sdk/cangjie"
+          _had_u=0
+          case "$-" in
+            *u*) _had_u=1; set +u ;;
+          esac
+          pushd "$CANGJIE_HOME" >/dev/null
+          . ./envsetup.sh
+          popd >/dev/null
+          if [ "$_had_u" = "1" ]; then set -u; fi
+          unset _had_u
+          EOF
+          . "$HOME/sdk/env.sh"
+          cjc --version
+          cjpm --version
+          command -v cjcov && cjcov --version || { echo "::error::SDK 里没有 cjcov"; exit 1; }
+
+      - name: Coverage test
+        env:
+          TEST_CMD: ${{ inputs.test_cmd }}
+        run: |
+          set -euo pipefail
+          . "$HOME/sdk/env.sh"
+          cd work/repo
+          echo "+ $TEST_CMD"
+          set -o pipefail
+          bash -c "$TEST_CMD" 2>&1 | tee /tmp/cov-test.log
+          sed -e 's/\x1b\[[0-9;]*m//g' /tmp/cov-test.log > /tmp/cov-test.clean.log
+          if grep -q 'FAILED:' /tmp/cov-test.clean.log; then
+            grep -q 'FAILED: 0' /tmp/cov-test.clean.log
+          fi
+          echo "--- gcno/gcda:"
+          find . -name '*.gcno' -o -name '*.gcda' | sort | head -40
+
+      - name: Generate coverage report (cjcov)
+        id: cjcov
+        env:
+          EXCLUDE: ${{ inputs.coverage_exclude }}
+        run: |
+          set -euo pipefail
+          . "$HOME/sdk/env.sh"
+          cd work/repo
+          rm -rf cov_report
+          if [ -n "$EXCLUDE" ]; then
+            cjcov -r . -s . -j -o cov_report --html-details -e "$EXCLUDE" 2>&1 | tee /tmp/cov-cjcov.log
+          else
+            cjcov -r . -s . -j -o cov_report --html-details 2>&1 | tee /tmp/cov-cjcov.log
+          fi
+          test -f cov_report/coverage.json
+          python3 - <<'EOF'
+          import json
+          d = json.load(open("cov_report/coverage.json"))
+          fl = d.get("fileLists", [])
+          def pct(files):
+              tot = sum(x["totalLines"] for x in files)
+              hit = sum(len(x["hitLines"]) for x in files)
+              return (hit, tot, (100.0 * hit / tot if tot else 0.0))
+          prod = [x for x in fl if not x["filepath"].split("/")[-1].endswith("_test.cj")
+                  and not x["filepath"].startswith("tests/")]
+          allh, allt, allp = pct(fl)
+          ph, pt, pp = pct(prod)
+          lines = []
+          lines.append(f"all={allp:.1f}% ({allh}/{allt})")
+          lines.append(f"prod={pp:.1f}% ({ph}/{pt})")
+          lines.append(f"files={len(fl)} prod_files={len(prod)}")
+          print("\n".join(lines))
+          with open("/tmp/cov-summary.txt", "w") as f:
+              f.write("\n".join(lines) + "\n")
+          with open("/tmp/cov-files.txt", "w") as f:
+              for x in sorted(fl, key=lambda y: (100.0 * len(y["hitLines"]) / y["totalLines"]) if y["totalLines"] else 0):
+                  t = x["totalLines"]; h = len(x["hitLines"])
+                  p = (100.0 * h / t) if t else 0.0
+                  f.write(f"| `{x['filepath']}` | {h} | {t} | {p:.1f}% |\n")
+          EOF
+          cat /tmp/cov-summary.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "### gitcode-coverage · \`${{ inputs.repo }}@${{ inputs.ref }}\`"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|:--|:--|"
+            echo "| commit | \`${commit:-unknown}\` |"
+            echo "| 结果 | ${{ job.status }} |"
+            echo "| 测试汇总 | $(grep -E 'Summary: TOTAL' -A3 /tmp/cov-test.clean.log 2>/dev/null | tail -1 | tr -d '\r' | sed 's/^ *//' || echo '(无)') |"
+            echo ""
+            if [ -f /tmp/cov-summary.txt ]; then
+              echo "**覆盖率（cjcov）**"
+              echo ""
+              echo '```'
+              cat /tmp/cov-summary.txt
+              echo '```'
+              echo ""
+              echo "<details><summary>逐文件覆盖率（低→高）</summary>"
+              echo ""
+              echo "| 文件 | 命中 | 总行 | 覆盖率 |"
+              echo "|:--|--:|--:|--:|"
+              cat /tmp/cov-files.txt
+              echo ""
+              echo "</details>"
+            else
+              echo "（未生成 coverage.json）"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-report
+          path: |
+            work/repo/cov_report
+            /tmp/cov-test.clean.log
+            /tmp/cov-cjcov.log
+          if-no-files-found: warn
