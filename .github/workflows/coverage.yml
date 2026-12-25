@@ -1,7 +1,8 @@
 name: gitcode-coverage
 
 # 在 GitHub Actions 上跑覆盖率（cjcov）：cjpm test --coverage → cjcov HTML/JSON 报告 → artifact + Step Summary。
-# 仅为可行性验证入口：目标是仓根包（cjpm test --coverage），跨子目录（tests/llt 等）暂不支持。
+# 支持仓根包 + 额外测试子目录（extra_test_dirs，如 tests/llt：独立 module 的 T2 测试）：
+# 各目录分别 `cjpm test --coverage`，cjcov 在仓根递归扫所有 *.gcno/*.gcda 并按源文件合并命中行（union）。
 
 on:
   workflow_dispatch:
@@ -22,6 +23,11 @@ on:
         type: string
       coverage_exclude:
         description: "cjcov -e（源码前缀排除，可留空）"
+        required: false
+        default: ""
+        type: string
+      extra_test_dirs:
+        description: "覆盖率测试的额外子目录（空格分隔，如 tests/llt）"
         required: false
         default: ""
         type: string
@@ -154,6 +160,33 @@ jobs:
           echo "--- gcno/gcda:"
           find . -name '*.gcno' -o -name '*.gcda' | sort | head -40
 
+      - name: Coverage test (extra dirs)
+        if: inputs.extra_test_dirs != ''
+        env:
+          TEST_CMD: ${{ inputs.test_cmd }}
+          EXTRA_DIRS: ${{ inputs.extra_test_dirs }}
+        run: |
+          set -euo pipefail
+          . "$HOME/sdk/env.sh"
+          for d in $EXTRA_DIRS; do
+            if [ ! -f "work/repo/$d/cjpm.toml" ]; then
+              echo "::warning::跳过 $d（没有 cjpm.toml）"
+              continue
+            fi
+            echo "=== $d"
+            key="$(echo "$d" | tr '/' '-')"
+            cd "work/repo/$d"
+            set -o pipefail
+            bash -c "$TEST_CMD" 2>&1 | tee "/tmp/cov-test-$key.log"
+            sed -e 's/\x1b\[[0-9;]*m//g' "/tmp/cov-test-$key.log" > "/tmp/cov-test-$key.clean.log"
+            if grep -q 'FAILED:' "/tmp/cov-test-$key.clean.log"; then
+              grep -q 'FAILED: 0' "/tmp/cov-test-$key.clean.log"
+            fi
+            cd "$GITHUB_WORKSPACE"
+          done
+          echo "--- gcno/gcda:"
+          find work/repo -name '*.gcno' -o -name '*.gcda' | sort | head -60
+
       - name: Generate coverage report (cjcov)
         id: cjcov
         env:
@@ -207,7 +240,11 @@ jobs:
             echo "|:--|:--|"
             echo "| commit | \`${commit:-unknown}\` |"
             echo "| 结果 | ${{ job.status }} |"
-            echo "| 测试汇总 | $(grep -E 'Summary: TOTAL' -A3 /tmp/cov-test.clean.log 2>/dev/null | tail -1 | tr -d '\r' | sed 's/^ *//' || echo '(无)') |"
+            for f in /tmp/cov-test.clean.log /tmp/cov-test-*.clean.log; do
+              [ -f "$f" ] || continue
+              label="$(basename "$f" .clean.log | sed 's/^cov-test-//; s/^cov-test$/root/')"
+              echo "| 测试汇总 ($label) | $(grep -E 'Summary: TOTAL' -A3 "$f" 2>/dev/null | tail -1 | tr -d '\r' | sed 's/^ *//' || echo '(无)') |"
+            done
             echo ""
             if [ -f /tmp/cov-summary.txt ]; then
               echo "**覆盖率（cjcov）**"
@@ -236,5 +273,6 @@ jobs:
           path: |
             work/repo/cov_report
             /tmp/cov-test.clean.log
+            /tmp/cov-test-*.clean.log
             /tmp/cov-cjcov.log
           if-no-files-found: warn
