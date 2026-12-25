@@ -211,7 +211,10 @@ jobs:
           python3 - <<'EOF'
           import json
           d = json.load(open("cov_report/coverage.json"))
-          fl = d.get("fileLists", [])
+          # cjcov 会把依赖库源码（gcno 路径解析成 ../../../../../.cjpm/repository/source/...）也列进 fileLists，
+          # 且这些文件命中恒为 0（命中数据不回写依赖库）⇒ 只统计仓内文件（相对路径、不以 .. 或 / 开头）。
+          fl = [x for x in d.get("fileLists", [])
+                if not x["filepath"].startswith("..") and not x["filepath"].startswith("/")]
           def pct(files):
               tot = sum(x["totalLines"] for x in files)
               hit = sum(len(x["hitLines"]) for x in files)
