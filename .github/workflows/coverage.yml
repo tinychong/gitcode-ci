@@ -197,6 +197,9 @@ jobs:
           TARGET_REPO: ${{ inputs.repo }}
           TARGET_REF: ${{ inputs.ref }}
           COMMIT_SHA: ${{ env.commit }}
+          TEST_CMD: ${{ inputs.test_cmd }}
+          XDIRS: ${{ inputs.extra_test_dirs }}
+          WORKFLOW_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           . "$HOME/sdk/env.sh"
@@ -272,6 +275,10 @@ jobs:
               "files": len(fl),
               "prod_files": len(prod),
               "tests": tests,
+              "metric_version": 1,
+              "test_cmd": os.environ.get("TEST_CMD", ""),
+              "extra_test_dirs": os.environ.get("XDIRS", ""),
+              "workflow_sha": os.environ.get("WORKFLOW_SHA", ""),
           }
           with open("/tmp/cov-record.json", "w") as f:
               json.dump(record, f, ensure_ascii=False)
@@ -320,11 +327,65 @@ jobs:
         env:
           WB_COVERAGE_URL: ${{ vars.WB_COVERAGE_URL || 'https://tinychong.cn/workbench/api/nodes/coverage' }}
           WB_COVERAGE_TOKEN: ${{ secrets.WB_COVERAGE_TOKEN }}
+          TARGET_REPO: ${{ inputs.repo }}
+          TARGET_REF: ${{ inputs.ref }}
+          TEST_CMD: ${{ inputs.test_cmd }}
+          XDIRS: ${{ inputs.extra_test_dirs }}
+          COMMIT_SHA: ${{ env.commit }}
+          WORKFLOW_SHA: ${{ github.sha }}
+          JOB_STATUS: ${{ job.status }}
         run: |
           set -euo pipefail
           if [ ! -f /tmp/cov-record.json ]; then
-            echo "::warning::没有 /tmp/cov-record.json（覆盖率报告没生成），跳过工作台上报"
-            exit 0
+            if [ "$JOB_STATUS" != "failure" ] && [ "$JOB_STATUS" != "cancelled" ]; then
+              echo "::warning::没有 /tmp/cov-record.json（不是失败），跳过工作台上报"
+              exit 0
+            fi
+            # 失败/取消的 run 也落一行（status=failure，coverage 不提供 0/0 以外的数字）：
+            # 工作台据此显示「最近一次失败」而不是把该仓当成没跑过（设计 2026-12-26 D3）。
+            echo "覆盖率报告没生成（job=$JOB_STATUS）→ 生成 status=failure 记录并上报"
+            python3 - <<'PYEOF'
+          import glob, json, os, re, time
+          def tests_of(path, label):
+              try:
+                  txt = open(path, encoding="utf-8", errors="replace").read()
+              except OSError:
+                  return None
+              m = re.findall(r"Summary: TOTAL: (\d+)[\s\S]{0,64}?PASSED: (\d+), SKIPPED: (\d+), ERROR: (\d+)[\s\S]{0,64}?FAILED: (\d+)", txt)
+              if not m:
+                  return None
+              t, p, sk, er, fa = (int(v) for v in m[-1])
+              return {"dir": label, "total": t, "passed": p, "failed": fa}
+          tests = []
+          rt = tests_of("/tmp/cov-test.clean.log", "")
+          if rt:
+              tests.append(rt)
+          for path in sorted(glob.glob("/tmp/cov-test-*.clean.log")):
+              lab = os.path.basename(path)[len("cov-test-"):-len(".clean.log")].replace("-", "/")
+              item = tests_of(path, lab)
+              if item:
+                  tests.append(item)
+          rid = os.environ.get("GITHUB_RUN_ID", "0")
+          server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+          rec = {
+              "schema": "tinyworld.coverage.v1",
+              "repo": os.environ.get("TARGET_REPO", ""),
+              "ref": os.environ.get("TARGET_REF", "main"),
+              "commit": os.environ.get("COMMIT_SHA", ""),
+              "run_id": int(rid) if rid.isdigit() else 0,
+              "run_url": f"{server}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{rid}",
+              "status": os.environ.get("JOB_STATUS", "failure"),
+              "finished_at": int(time.time()),
+              "tests": tests,
+              "metric_version": 1,
+              "test_cmd": os.environ.get("TEST_CMD", ""),
+              "extra_test_dirs": os.environ.get("XDIRS", ""),
+              "workflow_sha": os.environ.get("WORKFLOW_SHA", ""),
+          }
+          with open("/tmp/cov-record.json", "w") as f:
+              json.dump(rec, f, ensure_ascii=False)
+          print("failure record:", json.dumps(rec, ensure_ascii=False))
+          PYEOF
           fi
           if [ -z "${WB_COVERAGE_TOKEN:-}" ]; then
             echo "::warning::WB_COVERAGE_TOKEN 未配置（Settings → Secrets），跳过工作台上报"
